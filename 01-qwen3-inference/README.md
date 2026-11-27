@@ -21,6 +21,12 @@ A complete inference engine for **Qwen/Qwen3-0.6B** written in **100% pure x86-6
   ```bash
   pip install numpy huggingface_hub
   ```
+- End-to-end verification against PyTorch (optional):
+  ```bash
+  pip install torch transformers accelerate
+  ```
+
+On a Mac with Apple Silicon, see [Running on macOS (Apple Silicon)](#running-on-macos-apple-silicon).
 
 ---
 
@@ -33,9 +39,11 @@ Using the Hugging Face CLI (`hf` or `huggingface-cli`):
 ```bash
 mkdir -p models
 hf download Qwen/Qwen3-0.6B \
-  config.json model.safetensors tokenizer.json \
+  config.json model.safetensors tokenizer.json tokenizer_config.json \
   --local-dir models/qwen3-0.6b-bf16
 ```
+
+The export only reads `config.json`, `model.safetensors` and `tokenizer.json`. The PyTorch check in `scripts/verify_ref.py` also needs `tokenizer_config.json`, which holds the chat template.
 
 *(If you have the older CLI installed, replace `hf download` with `huggingface-cli download`.)*
 
@@ -106,6 +114,145 @@ There is no dynamic section in this file.
 
 ---
 
+## Running on macOS (Apple Silicon)
+
+`asm-llm` is a Linux x86-64 program. It makes Linux system calls directly, so there is no native macOS build. On an Apple Silicon Mac it runs in an x86-64 Linux container under Docker Desktop, and Rosetta translates the instructions. Rosetta reports AVX2, FMA and F16C to the container (no AVX-512), and the math unit tests give the same error values as the table in [Verification](#verification).
+
+Steps 1 and 2 (download and export) run natively on macOS. Building, running and checking `asm-llm` happen in the container.
+
+Tested on a MacBook Pro with an M3 Max (12 performance and 4 efficiency cores, 48 GB), macOS 27.2, Docker Desktop 29.9 and Python 3.15.
+
+### Requirements
+
+- Docker Desktop, with **Use Rosetta for x86_64/amd64 emulation on Apple Silicon** turned on in Settings > General.
+- Python 3 and the Hugging Face CLI, for example from Homebrew:
+  ```bash
+  brew install python hf
+  ```
+
+### 1. Download and export the weights
+
+Homebrew's Python does not allow a global `pip install`, so create a virtual environment in the repository root (`.venv/` is in `.gitignore`):
+
+```bash
+python3 -m venv .venv
+.venv/bin/pip install numpy huggingface_hub
+```
+
+Then follow [step 1](#1-download-qwenqwen3-06b) as written, and run [step 2](#2-export-weights-to-asmbin-q8_0) with `.venv/bin/python`:
+
+```bash
+.venv/bin/python scripts/export_weights.py \
+  --model-dir models/qwen3-0.6b-bf16 \
+  --out models/qwen3-0.6b-q8_0.asmbin \
+  --scale-dtype fp16
+```
+
+The export takes about 2 seconds on an M3 Max and writes the same 643,469,504-byte file as on Linux.
+
+### 2. Create the build image
+
+Build a small Debian x86-64 image with the assembler, linker and Python:
+
+```bash
+docker build --platform linux/amd64 -t llm-asm - <<'EOF'
+FROM debian:bookworm-slim
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends nasm binutils make file python3 python3-numpy \
+ && rm -rf /var/lib/apt/lists/*
+WORKDIR /src
+EOF
+```
+
+Pass `--platform linux/amd64` to `docker build`. If you only put it in the `FROM` line, `docker run --platform linux/amd64 llm-asm` will not find the image.
+
+Check that the container sees the CPU features the engine needs:
+
+```bash
+docker run --rm --platform linux/amd64 llm-asm \
+  sh -c 'grep -o -w -E "avx2|fma|f16c" /proc/cpuinfo | sort -u'
+```
+
+It should print `avx2`, `f16c` and `fma`. If it prints nothing, Rosetta is off and Docker is using QEMU. QEMU also runs the binary correctly, but at about 0.3 tok/s.
+
+### 3. Build and test
+
+Run the build from the repository root:
+
+```bash
+docker run --rm --platform linux/amd64 -v "$PWD":/src llm-asm make inference test-math FAST_Q8=1
+docker run --rm --platform linux/amd64 -v "$PWD":/src llm-asm make check
+docker run --rm --platform linux/amd64 -v "$PWD":/src llm-asm python3 scripts/test_math.py build/test_math
+```
+
+The binary is 14,712 bytes, as on Linux, and all kernel tests pass.
+
+#### `FAST_Q8=0` needs an extra linker flag
+
+The `FAST_Q8=0` build crashes with a segmentation fault under Rosetta as soon as it starts, in both `asm-llm` and `test_math`. In that build the last `LOAD` segment holds only `.bss` (no file data) and starts partway into a page (`0x402600` for `test_math`). Rosetta does not map that segment correctly. The same binary runs correctly under QEMU's x86-64 emulator. The `FAST_Q8=1` build is not affected, because its `.bss` segment starts on a page boundary.
+
+Linking with `-n` puts code and data in a single segment, which avoids the problem:
+
+```bash
+docker run --rm --platform linux/amd64 -v "$PWD":/src llm-asm \
+  make inference test-math FAST_Q8=0 \
+  LDFLAGS="--gc-sections -s -z noexecstack -z noseparate-code -n"
+```
+
+`ld` warns that the segment is writable and executable (RWX). The binary is 13,944 bytes instead of 14,008, the kernel tests pass, and the output matches the Python Q8_0 reference (cosine similarity `1.000000000`, 64/64 greedy tokens).
+### 4. Run inference
+
+`scripts/asm-llm-docker` runs `build/asm-llm` in the container. It mounts the repository at the same path inside the container, so paths to models and output files work unchanged:
+
+```bash
+scripts/asm-llm-docker -m models/qwen3-0.6b-q8_0.asmbin \
+  -p "Explain how a CPU cache works in 3 concise sentences." -n 128 -t 12
+
+# Interactive chat
+scripts/asm-llm-docker -m models/qwen3-0.6b-q8_0.asmbin --chat -t 12
+```
+
+Set `-t` to the number of performance cores, which `sysctl -n hw.perflevel0.physicalcpu` prints (12 on an M3 Max). The default of 32, or any value above that number, is much slower. At 16 threads, decode runs at a third of the 12-thread speed. The thread pool waits for every worker after each matmul, and threads that land on efficiency cores are the likely cause.
+
+Decode speed with `FAST_Q8=1` on an M3 Max under Rosetta, measured the same way as the [benchmarks](#benchmarks-llmasm-vs-llamacpp-cpu-q8_0-amd-epyc-7642) below (34 prompt tokens, 64 generated tokens, mean of 3 runs):
+
+| Threads | Decode |
+|---:|---:|
+| 1 | 13.5 tok/s |
+| 4 | 47.9 tok/s |
+| 8 | 92.6 tok/s |
+| 12 | 125.8 tok/s |
+| 16 | 48.2 tok/s |
+
+`FAST_Q8=0` (built with `-n`) decodes at 88 tok/s with 12 threads.
+
+### 5. Verify against PyTorch
+
+Run `scripts/verify_ref.py` natively, and pass the wrapper as `--compare-asm`. The script writes logits to a temporary file, and that file has to be inside the repository so the container can see it, so set `TMPDIR` to a folder there:
+
+```bash
+.venv/bin/pip install torch transformers accelerate
+mkdir -p build/tmp
+TMPDIR=$PWD/build/tmp .venv/bin/python scripts/verify_ref.py \
+  --model models/qwen3-0.6b-q8_0.asmbin \
+  --ref-dir models/qwen3-0.6b-bf16 \
+  --compare-asm scripts/asm-llm-docker \
+  --threads 12 \
+  --prompt "Explain the difference between L1, L2, and L3 CPU caches and why cache locality matters."
+```
+
+Results on an M3 Max with `FAST_Q8=1` (torch 2.15, transformers 5.24):
+
+| Comparison | Tokenizer match | `max_abs_diff` | `mean_abs_diff` | `cosine_similarity` | Greedy match |
+|---|---|---:|---:|---:|---|
+| `asm-llm` vs PyTorch FP32 | Exact (34/34) | `0.603455` | `0.099725` | `0.9996517` | 64/64 |
+| `asm-llm` vs Python v2 Q8_0 ref | Exact (34/34) | `0.583078` | `0.121620` | `0.9996510` | 64/64 |
+| Python v2 Q8_0 ref vs PyTorch FP32 | Exact (34/34) | `0.452866` | `0.080212` | `0.9998394` | 64/64 |
+
+The `asm-llm` results against the Python reference match the Linux table to 5 decimal places. The PyTorch columns differ slightly, which is expected from a newer torch release.
+
+---
+
 ## CLI Reference
 
 | Flag | Default | Description |
@@ -167,8 +314,11 @@ python3 scripts/verify_ref.py \
   --model models/qwen3-0.6b-q8_0.asmbin \
   --ref-dir models/qwen3-0.6b-bf16 \
   --compare-asm build/asm-llm \
-  --threads 16
+  --threads 16 \
+  --prompt "Explain the difference between L1, L2, and L3 CPU caches and why cache locality matters."
 ```
+
+Without `--prompt`, the script uses a shorter default prompt (25 tokens) and the numbers will not match the table below.
 
 Prompt: `"Explain the difference between L1, L2, and L3 CPU caches and why cache locality matters."` (`34` prompt tokens, `64` generated tokens, `.asmbin` v2 FP16 scales):
 

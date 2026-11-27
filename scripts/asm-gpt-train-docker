@@ -1,0 +1,10 @@
+#!/bin/sh
+# Run build/asm-gpt-train in an x86-64 Linux container (macOS on Apple Silicon).
+# The repository is mounted at the same path inside the container, so
+# absolute paths (for example a --dump-debug folder under $TMPDIR) still work
+# as long as they are inside the repository. A terminal is passed through
+# only when stdin and stdout are both terminals.
+tty=
+[ -t 0 ] && [ -t 1 ] && tty=-t
+exec docker run --rm -i $tty --platform linux/amd64 \
+  -v "$PWD:$PWD" -w "$PWD" llm-asm ./build/asm-gpt-train "$@"

@@ -28,6 +28,8 @@ A standalone bootable x86-64 operating system that runs **Qwen/Qwen3-0.6B** dire
   ```
 - An exported `models/qwen3-0.6b-q8_0.asmbin` file (`--scale-dtype fp16` v2 recommended, or legacy v1 `--scale-dtype fp32`; see [Phase 1 setup](../01-qwen3-inference/README.md#1-download-qwenqwen3-06b)).
 
+On a Mac with Apple Silicon, see [Running on macOS (Apple Silicon)](#running-on-macos-apple-silicon).
+
 ---
 
 ## Build
@@ -138,6 +140,114 @@ qm terminal 250
 ```
 
 *(Note: `--cpu host` is required so the VM exposes AVX2 + FMA, and `--balloon 0` ensures 2 GiB of contiguous guest RAM for the 649 MiB model + 449 MiB KV-cache arena.)*
+
+---
+
+## Running on macOS (Apple Silicon)
+
+The kernel boots on a Mac, but only slowly. KVM does not exist on macOS, and Apple's Hypervisor framework cannot run x86-64 guests. QEMU therefore emulates the CPU in software (TCG), and decode runs at about 5 tok/s instead of 135. This is enough to try the OS, check parity with Phase 1 and test the ISO, but not to measure performance.
+
+Tested on a MacBook Pro with an M3 Max (12 performance and 4 efficiency cores), macOS 27.2, QEMU 11.1 from Homebrew and Docker Desktop 29.9.
+
+### Requirements
+
+- The `llm-asm` Docker image and the exported model from the [Phase 1 macOS steps](../01-qwen3-inference/README.md#running-on-macos-apple-silicon). The kernel is linked with GNU `ld` and `objcopy` for x86-64, so it is built in that container.
+- QEMU, installed natively:
+  ```bash
+  brew install qemu
+  ```
+
+### Build
+
+```bash
+docker run --rm --platform linux/amd64 -v "$PWD":/src llm-asm make os FAST_Q8=1
+docker run --rm --platform linux/amd64 -v "$PWD":/src llm-asm make os-check
+```
+
+The kernel is 24,252 bytes, as on Linux. Unlike Phase 1, `FAST_Q8=0` needs no extra linker flag here, because the kernel never runs under Rosetta.
+
+### Boot in QEMU
+
+`make os-run` passes `-enable-kvm -cpu host`, which fails on macOS. Run QEMU directly with TCG instead. `-cpu max` gives the emulated CPU AVX2, FMA and F16C, and `thread=multi` runs each vCPU on its own host thread:
+
+```bash
+qemu-system-x86_64 -accel tcg,thread=multi -cpu max -m 2G -smp 12 \
+  -kernel build/asm-llm-os.elf \
+  -initrd models/qwen3-0.6b-q8_0.asmbin \
+  -nographic
+```
+
+This opens the `asm-llm>` chat on the terminal. Type `/quit` to power off, or press Ctrl-A then X to stop QEMU.
+
+To run one prompt and shut down:
+
+```bash
+qemu-system-x86_64 -accel tcg,thread=multi -cpu max -m 2G -smp 12 \
+  -kernel build/asm-llm-os.elf \
+  -initrd models/qwen3-0.6b-q8_0.asmbin \
+  -append 'prompt="Explain how a CPU cache works in 3 concise sentences." max_tokens=64 think=0 shutdown=1' \
+  -nographic
+```
+
+Decode speed under TCG on an M3 Max (34 prompt tokens, 16 generated tokens):
+
+| vCPUs | Prefill | Decode |
+|---:|---:|---:|
+| 1 | 0.75 tok/s | 0.57 tok/s |
+| 8 | 4.90 tok/s | 3.74 tok/s |
+| 12 | 6.92 tok/s | 5.29 tok/s |
+| 16 | 5.41 tok/s | 4.34 tok/s |
+
+As with Phase 1, use one vCPU per performance core (`sysctl -n hw.perflevel0.physicalcpu`). The kernel still boots in about 100 ms, because boot does very little computing.
+
+### Build and boot the ISO
+
+`scripts/mkiso.sh` needs the GRUB tools, so install them in a one-off container and build the ISO there:
+
+```bash
+docker run --rm --platform linux/amd64 -v "$PWD":/src llm-asm sh -c '
+  apt-get update && apt-get install -y --no-install-recommends \
+    grub-pc-bin grub-efi-amd64-bin grub-common mtools xorriso &&
+  make os-iso MODEL=models/qwen3-0.6b-q8_0.asmbin'
+```
+
+Boot it with SeaBIOS (the QEMU default):
+
+```bash
+qemu-system-x86_64 -accel tcg,thread=multi -cpu max -m 2G -smp 12 \
+  -cdrom build/asm-llm-os.iso -nographic
+```
+
+Or with UEFI, using the firmware that ships with Homebrew's QEMU. The file is a flash image, so pass it as a `pflash` drive. `-bios` fails with `could not load PC BIOS`:
+
+```bash
+qemu-system-x86_64 -accel tcg,thread=multi -cpu max -m 2G -smp 12 \
+  -drive if=pflash,format=raw,readonly=on,file=/opt/homebrew/share/qemu/edk2-x86_64-code.fd \
+  -cdrom build/asm-llm-os.iso -nographic
+```
+
+GRUB takes about 50 seconds to load the 614 MiB model under TCG before the `asm-llm>` prompt appears.
+
+### Check parity with Phase 1
+
+`scripts/verify_os.py` runs QEMU with `-enable-kvm -cpu host`, uses timeouts of 30 to 90 seconds and sweeps up to 32 vCPUs, so it does not work on macOS. To compare the kernel with Phase 1 by hand, print the token IDs from both and diff them. This uses `scripts/asm-llm-docker` from the Phase 1 macOS steps:
+
+```bash
+P="Explain the difference between L1, L2, and L3 CPU caches and why cache locality matters."
+mkdir -p build/tmp
+
+scripts/asm-llm-docker -m models/qwen3-0.6b-q8_0.asmbin -p "$P" -n 64 -t 12 --print-tokens \
+  2>&1 >/dev/null | grep TOKENS > build/tmp/phase1.txt
+
+qemu-system-x86_64 -accel tcg,thread=multi -cpu max -m 2G -smp 12 \
+  -kernel build/asm-llm-os.elf -initrd models/qwen3-0.6b-q8_0.asmbin \
+  -append "prompt=\"$P\" max_tokens=64 think=0 shutdown=1 print_tokens=1" -nographic \
+  | tr -d '\r' | grep -o -E '(PROMPT|GEN)_TOKENS:[0-9,]+' > build/tmp/os.txt
+
+diff build/tmp/phase1.txt build/tmp/os.txt && echo "tokens match"
+```
+
+On an M3 Max all 34 prompt tokens and 64 generated tokens match.
 
 ---
 

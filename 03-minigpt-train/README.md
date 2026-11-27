@@ -2,7 +2,7 @@
 
 A complete Transformer training and autoregressive inference engine written in **100% pure x86-64 NASM assembly**. **Zero Python, zero C, zero libc, zero libm, and zero runtime dependencies** are needed to train a language model from scratch and generate text from it.
 
-- **32,752 bytes (`32.0 KiB`)** stripped static Linux x86-64 ELF (`.text` = 27,954 B, `.rodata` = 4,173 B, `.bss` = 173,568 B `NOBITS`, zero dynamic libraries).
+- **32,944 bytes (`32.2 KiB`)** stripped static Linux x86-64 ELF (`.text` = 28,114 B, `.rodata` = 4,205 B, `.bss` = 173,568 B `NOBITS`, zero dynamic libraries).
 - **Modern Llama/GPT FP32 architecture:** auto-discovered character vocabulary, pre-norm RMSNorm, split-half RoPE (FP64-precomputed cos/sin tables), Causal Multi-Head Self-Attention, SwiGLU MLP, untied `tok_emb` and `lm_head`, and numerically stable Cross-Entropy Loss.
 - **Hand-written `6x16` AVX2+FMA FP32 SGEMM:** 12 YMM accumulators, zero stack traffic in the inner `k`-loop, supporting `NN`, `TN`, and `NT` layouts with disjoint tile parallelism over our zero-libc `clone()` + `futex()` thread pool (**bit-exact** across `1T..24T`).
 - **Full analytical backward pass + decoupled AdamW:** verified per-tensor against PyTorch CPU across all **21 parameter tensors** (`worst max_abs_diff = 3.35e-8`, `min cosine_sim = 1.0000000000`), global L2 gradient clipping, linear warmup + cosine LR decay, and `.gptckpt` binary checkpoints.
@@ -22,6 +22,8 @@ A complete Transformer training and autoregressive inference engine written in *
   ```bash
   pip install numpy torch
   ```
+
+On a Mac with Apple Silicon, see [Running on macOS (Apple Silicon)](#running-on-macos-apple-silicon).
 
 ---
 
@@ -47,7 +49,7 @@ make train-check
 Expected ELF inspection output:
 
 ```text
--rwxr-xr-x 1 user user 32752 build/asm-gpt-train
+-rwxr-xr-x 1 user user 32944 build/asm-gpt-train
 build/asm-gpt-train: ELF 64-bit LSB executable, x86-64, version 1 (SYSV), statically linked, stripped
 There is no dynamic section in this file.
 ```
@@ -110,6 +112,68 @@ CUDA_VISIBLE_DEVICES="" python3 scripts/verify_train_ref.py \
   --bin build/asm-gpt-train \
   --data data/tinyshakespeare.txt
 ```
+
+---
+
+## Running on macOS (Apple Silicon)
+
+`asm-gpt-train` is a Linux x86-64 program, like Phase 1. On an Apple Silicon Mac it runs in an x86-64 Linux container under Docker Desktop with Rosetta. The dataset download and the PyTorch check run natively.
+
+Tested on a MacBook Pro with an M3 Max (12 performance and 4 efficiency cores), macOS 27.2 and Docker Desktop 29.9.
+
+### Requirements
+
+- The `llm-asm` Docker image from the [Phase 1 macOS steps](../01-qwen3-inference/README.md#running-on-macos-apple-silicon), with Rosetta turned on in Docker Desktop.
+- For the PyTorch check only: the `.venv` from the same steps, with `torch` installed.
+
+### Build
+
+Download TinyShakespeare as in [step 1](#1-download-tinyshakespeare), then build in the container:
+
+```bash
+docker run --rm --platform linux/amd64 -v "$PWD":/src llm-asm make train
+docker run --rm --platform linux/amd64 -v "$PWD":/src llm-asm make train-check
+```
+
+The binary is 32,944 bytes, the same as a Linux build with NASM 2.16 and binutils 2.40. Its `.bss` segment starts on a page boundary, so it does not hit the Rosetta problem described in the [Phase 1 notes on `FAST_Q8=0`](../01-qwen3-inference/README.md#fast_q80-needs-an-extra-linker-flag).
+
+### Train and generate
+
+`scripts/asm-gpt-train-docker` runs `build/asm-gpt-train` in the container with the repository mounted at the same path. When you run it from a terminal, it passes the terminal through, so the live Braille TUI works. Use it in place of `./build/asm-gpt-train` in steps 3 to 5, and set `-t` to the number of performance cores (`sysctl -n hw.perflevel0.physicalcpu`):
+
+```bash
+scripts/asm-gpt-train-docker \
+  --data data/tinyshakespeare.txt \
+  --layers 6 --dim 192 --heads 6 --hidden 512 \
+  --batch 16 --seq 128 --steps 400 \
+  --lr 0.002 --wd 0.15 --grad-clip 1.0 --warmup 40 --seed 42 \
+  -t 12 --eval-every 40 --sample-every 100 --sample-tokens 200 \
+  --prompt "ROMEO:\n" --save checkpoints/demo.ckpt
+```
+
+Training speed on an M3 Max (`B=16, T=256`, 60 steps, plain mode):
+
+| Threads | ms/step | Train tok/s |
+|---:|---:|---:|
+| 4 | 960 | 4,269 |
+| 8 | 534 | 7,664 |
+| 12 | 398 | 10,304 |
+| 16 | 410 | 9,993 |
+
+The 400-step demo takes 87 s. The full 1,500-step run from step 4 takes about 11 minutes with `-t 12`, and `val_loss` falls from `4.1906` to `1.5123`, the same values as the [training curve](#tinyshakespeare-training-curve-268m-params-b16-t256--t-24-24572-s) on the AMD EPYC 7642.
+
+### Verify against PyTorch
+
+Run the script natively and pass the wrapper as `--bin`. The script writes debug dumps to a temporary folder, which has to be inside the repository so the container can see it:
+
+```bash
+mkdir -p build/tmp
+TMPDIR=$PWD/build/tmp CUDA_VISIBLE_DEVICES="" .venv/bin/python scripts/verify_train_ref.py \
+  --bin scripts/asm-gpt-train-docker \
+  --data data/tinyshakespeare.txt
+```
+
+All gates pass on an M3 Max. Forward loss, all 21 gradient tensors and the 10-step AdamW run match PyTorch, and the results are bit-exact across 1, 8 and 16 threads.
 
 ---
 

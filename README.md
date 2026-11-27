@@ -183,6 +183,7 @@ llm.asm/
 - **Phase 1 & 3 runtime:** Any Linux x86-64 kernel. Zero shared libraries (`readelf -d` reports no dynamic section).
 - **Phase 2 runtime (optional):** `qemu-system-x86_64` with KVM, or any x86-64 hypervisor/bare-metal machine (Proxmox VE, VirtualBox, real hardware). Building bootable ISOs uses `grub-mkrescue` (`grub-pc-bin`, `grub-efi-amd64-bin`, `mtools`, `xorriso`).
 - **Offline tooling (optional):** `python3` + `numpy` only for one-time `Qwen3-0.6B` `.asmbin` export and reference verification (`torch` + `transformers` only if running PyTorch parity checks).
+- **macOS on Apple Silicon:** Phases 1 and 3 run in an x86-64 Linux container under Docker Desktop with Rosetta (Phase 1 decodes at about 126 tok/s on an M3 Max). Phase 2 boots in QEMU with software CPU emulation, at about 5 tok/s. See the macOS section in each guide: [Phase 1](01-qwen3-inference/README.md#running-on-macos-apple-silicon), [Phase 2](02-baremetal-os/README.md#running-on-macos-apple-silicon), [Phase 3](03-minigpt-train/README.md#running-on-macos-apple-silicon).
 
 ---
 
